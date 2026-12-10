@@ -39,8 +39,36 @@ AXMATH_FORMATS = {CONTINUOUS: "(#E1)", DOT: "(#S1.#E1)", DASH: "(#S1-#E1)"}
 RESET = re.compile(r"\\r(?:\s+(-?\d+))?(?=\s|$)", re.I)
 AX_MARK = "AMMPlaceRM"
 DISPLAY = "AMDisplayEquation"
+SECTION_STYLE = "AMEquationSection"
 SEQUENCE = re.compile(r"\s*SEQ\s+(AMEqn|AMSec|AMChap)\b(.*)", re.I)
+SHAPE_HEIGHT_PT = re.compile(r"(?:^|;)\s*height\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*pt\b", re.I)
 XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
+PPR_ORDER = (
+    "pStyle", "keepNext", "keepLines", "pageBreakBefore", "framePr", "widowControl",
+    "numPr", "suppressLineNumbers", "pBdr", "shd", "tabs", "suppressAutoHyphens",
+    "kinsoku", "wordWrap", "overflowPunct", "topLinePunct", "autoSpaceDE", "autoSpaceDN",
+    "bidi", "adjustRightInd", "snapToGrid", "spacing", "ind", "contextualSpacing",
+    "mirrorIndents", "suppressOverlap", "jc", "textDirection", "textAlignment",
+    "textboxTightWrap", "outlineLvl", "divId", "cnfStyle", "rPr", "sectPr", "pPrChange",
+)
+PPR_RANK = {name: index for index, name in enumerate(PPR_ORDER)}
+RPR_ORDER = (
+    "rStyle", "rFonts", "b", "bCs", "i", "iCs", "caps", "smallCaps", "strike", "dstrike",
+    "outline", "shadow", "emboss", "imprint", "noProof", "snapToGrid", "vanish", "webHidden",
+    "color", "spacing", "w", "kern", "position", "sz", "szCs", "highlight", "u", "effect",
+    "bdr", "shd", "fitText", "vertAlign", "rtl", "cs", "em", "lang", "eastAsianLayout",
+    "specVanish", "oMath", "rPrChange",
+)
+RPR_RANK = {name: index for index, name in enumerate(RPR_ORDER)}
+STYLE_ORDER = (
+    "name", "aliases", "basedOn", "next", "link", "autoRedefine", "hidden", "uiPriority",
+    "semiHidden", "unhideWhenUsed", "qFormat", "locked", "personal", "personalCompose",
+    "personalReply", "rsid", "pPr", "rPr", "tblPr", "trPr", "tcPr", "tblStylePr",
+)
+STYLE_RANK = {name: index for index, name in enumerate(STYLE_ORDER)}
+DISPLAY_CLEANABLE_PPR = {"pStyle", "jc", "ind", "spacing", "tabs", "snapToGrid", "rPr"}
+INLINE_SPACING_MODES = ("preserve", "all", "off")
+LAYOUT_MODES = ("tabs", "responsive")
 
 
 def q(tag):
@@ -337,7 +365,37 @@ def marker_span(paragraph, marker):
             group = []
 
 
-def replace_marker(span, run):
+def set_ordered_child(parent, element, rank_map):
+    local = xml.QName(element).localname
+    for existing in list(parent):
+        if xml.QName(existing).localname == local:
+            parent.remove(existing)
+    rank = rank_map.get(local, len(rank_map))
+    for child in parent:
+        if rank_map.get(xml.QName(child).localname, len(rank_map)) > rank:
+            child.addprevious(element)
+            return element
+    parent.append(element)
+    return element
+
+
+def ensure_ppr(paragraph):
+    props = find(paragraph, "w:pPr")
+    if props is None:
+        props = node("w:pPr")
+        paragraph.insert(0, props)
+    return props
+
+
+def ensure_rpr(run):
+    props = find(run, "w:rPr")
+    if props is None:
+        props = node("w:rPr")
+        run.insert(0, props)
+    return props
+
+
+def replace_marker_runs(span, runs):
     first, start, _ = span[0]
     last, _, end = span[-1]
     first_run = first.getparent()
@@ -347,48 +405,243 @@ def replace_marker(span, run):
     tail.text = suffix
     if suffix:
         tail.set(XML_SPACE, "preserve")
-    first_run.addprevious(run)
+    anchor = first_run
+    for inserted in runs:
+        anchor.addprevious(inserted)
     if prefix:
         first.text = prefix
         first.set(XML_SPACE, "preserve")
-        run.addprevious(first_run)
+        runs[0].addprevious(first_run)
     if suffix:
-        run.addnext(last_run)
+        runs[-1].addnext(last_run)
     for item, _, _ in span:
         old = item.getparent()
         if old is not first_run or not prefix:
             old.getparent().remove(old)
-    return run
+    return runs
 
 
-def add_display_layout(package, paragraph):
-    props = find(paragraph, "w:pPr")
-    if props is None:
-        props = node("w:pPr")
-        paragraph.insert(0, props)
-    if any(child.tag != q("w:pStyle") for child in props):
-        raise ValueError("Use a standalone display marker paragraph without direct layout overrides.")
-    ensure_style(package, DISPLAY, "paragraph")
-    style = find(props, "w:pStyle")
-    if style is not None:
-        props.remove(style)
-    props.insert(0, node("w:pStyle", val=DISPLAY))
-    set_alignment(paragraph, "center")
+def replace_marker(span, run):
+    return replace_marker_runs(span, [run])[0]
+
+
+def gutter_at_top(package):
+    settings_data = package.files.get("word/settings.xml")
+    if not settings_data:
+        return False
+    settings = parse(settings_data)
+    flag = find(settings, "w:gutterAtTop")
+    if flag is None:
+        return False
+    val = flag.get(q("w:val"))
+    return val is None or val.lower() not in ("0", "false", "off")
+
+
+def active_sect_pr(package, paragraph):
+    top = paragraph
+    while top is not None and top.getparent() is not package.body:
+        top = top.getparent()
+    cursor = top
+    while cursor is not None:
+        if cursor.tag == q("w:p"):
+            sect = find(cursor, "w:pPr/w:sectPr")
+            if sect is not None:
+                return sect
+        cursor = cursor.getnext()
+    return find(package.body, "w:sectPr")
+
+
+def section_text_width(package, paragraph=None):
+    sect = active_sect_pr(package, paragraph) if paragraph is not None else find(package.body, "w:sectPr")
+    if sect is None:
+        return 8306
+    pg_sz = find(sect, "w:pgSz")
+    pg_mar = find(sect, "w:pgMar")
+    page_w = int(pg_sz.get(q("w:w"), "11906")) if pg_sz is not None else 11906
+    left = int(pg_mar.get(q("w:left"), "1800")) if pg_mar is not None else 1800
+    right = int(pg_mar.get(q("w:right"), "1800")) if pg_mar is not None else 1800
+    gutter = 0 if gutter_at_top(package) else (int(pg_mar.get(q("w:gutter"), "0")) if pg_mar is not None else 0)
+    width = page_w - left - right - gutter
+    cols = find(sect, "w:cols")
+    if cols is not None:
+        num = int(cols.get(q("w:num"), "1") or "1")
+        if num > 1:
+            equal = cols.get(q("w:equalWidth"))
+            if equal is None or equal.lower() not in ("0", "false"):
+                space = int(cols.get(q("w:space"), "720") or "720")
+                width = (width - space * (num - 1)) // num
+            else:
+                first_col = find(cols, "w:col")
+                if first_col is not None and first_col.get(q("w:w")):
+                    width = int(first_col.get(q("w:w")))
+    return max(width, 2000)
+
+
+def section_tabs(package, paragraph=None):
+    width = section_text_width(package, paragraph)
+    return width // 2, width
+
+
+def build_tabs_element(center_pos, right_pos, clear_positions=()):
+    tabs = node("w:tabs")
+    for pos in clear_positions:
+        if pos not in (center_pos, right_pos):
+            tabs.append(node("w:tab", val="clear", pos=str(pos)))
+    tabs.append(node("w:tab", val="center", pos=str(center_pos)))
+    tabs.append(node("w:tab", val="right", pos=str(right_pos)))
+    return tabs
 
 
 def ensure_style(package, name, kind):
     part = "word/styles.xml"
     styles = parse(package.files[part])
-    if any(style.get(q("w:styleId")) == name for style in styles):
-        return
-    style = node("w:style", type=kind, styleId=name, customStyle="1")
-    style.append(node("w:name", val=name))
-    default = next((item.get(q("w:styleId")) for item in styles
-                    if item.get(q("w:type")) == kind and item.get(q("w:default")) == "1"), None)
-    if default:
-        style.append(node("w:basedOn", val=default))
-    styles.append(style)
+    style = next((item for item in styles if item.get(q("w:styleId")) == name), None)
+    if style is None:
+        style = node("w:style", type=kind, styleId=name, customStyle="1")
+        style.append(node("w:name", val=name))
+        default = next((item.get(q("w:styleId")) for item in styles
+                        if item.get(q("w:type")) == kind and item.get(q("w:default")) == "1"), None)
+        if default:
+            style.append(node("w:basedOn", val=default))
+        styles.append(style)
+        package.files[part] = serialize(styles)
+    return style
+
+
+def ensure_section_style(package):
+    part = "word/styles.xml"
+    styles = parse(package.files[part])
+    style = next((item for item in styles if item.get(q("w:styleId")) == SECTION_STYLE), None)
+    if style is None:
+        style = node("w:style", type="character", styleId=SECTION_STYLE, customStyle="1")
+        style.append(node("w:name", val=SECTION_STYLE))
+        default = next((item.get(q("w:styleId")) for item in styles
+                        if item.get(q("w:type")) == "character" and item.get(q("w:default")) == "1"), None)
+        if default:
+            style.append(node("w:basedOn", val=default))
+        styles.append(style)
+    rpr = find(style, "w:rPr")
+    if rpr is None:
+        rpr = node("w:rPr")
+        set_ordered_child(style, rpr, STYLE_RANK)
+    set_ordered_child(rpr, node("w:vanish"), RPR_RANK)
+    if find(rpr, "w:color") is None:
+        set_ordered_child(rpr, node("w:color", val="FF0000"), RPR_RANK)
     package.files[part] = serialize(styles)
+
+
+def build_display_spacing(display_spacing=None):
+    attrs = {"line": "240", "lineRule": "auto"}
+    if not display_spacing:
+        attrs.update(before="0", beforeLines="0", after="0", afterLines="0")
+        return node("w:spacing", **attrs)
+    if "before_lines" in display_spacing:
+        lines = display_spacing["before_lines"]
+        attrs["beforeLines"] = str(round(lines * 100))
+        attrs["before"] = "0" if lines == 0 else str(round(lines * 312))
+    elif "before_pt" in display_spacing:
+        attrs["before"] = str(round(display_spacing["before_pt"] * 20))
+    else:
+        attrs["before"] = "0"
+        attrs["beforeLines"] = "0"
+    if "after_lines" in display_spacing:
+        lines = display_spacing["after_lines"]
+        attrs["afterLines"] = str(round(lines * 100))
+        attrs["after"] = "0" if lines == 0 else str(round(lines * 312))
+    elif "after_pt" in display_spacing:
+        attrs["after"] = str(round(display_spacing["after_pt"] * 20))
+    else:
+        attrs["after"] = "0"
+        attrs["afterLines"] = "0"
+    return node("w:spacing", **attrs)
+
+
+def ensure_display_style(package, center_pos=None, right_pos=None, display_spacing=None):
+    if center_pos is None or right_pos is None:
+        center_pos, right_pos = section_tabs(package)
+    part = "word/styles.xml"
+    styles = parse(package.files[part])
+    default = next((item.get(q("w:styleId")) for item in styles
+                    if item.get(q("w:type")) == "paragraph" and item.get(q("w:default")) == "1"), None)
+    style = next((item for item in styles if item.get(q("w:styleId")) == DISPLAY), None)
+    if style is None:
+        style = node("w:style", type="paragraph", styleId=DISPLAY, customStyle="1")
+        set_ordered_child(style, node("w:name", val=DISPLAY), STYLE_RANK)
+        if default:
+            set_ordered_child(style, node("w:basedOn", val=default), STYLE_RANK)
+            set_ordered_child(style, node("w:next", val=default), STYLE_RANK)
+        styles.append(style)
+    elif default and find(style, "w:next") is None:
+        set_ordered_child(style, node("w:next", val=default), STYLE_RANK)
+    ppr = find(style, "w:pPr")
+    if ppr is None:
+        ppr = node("w:pPr")
+        set_ordered_child(style, ppr, STYLE_RANK)
+    set_ordered_child(ppr, build_tabs_element(center_pos, right_pos), PPR_RANK)
+    set_ordered_child(ppr, build_display_spacing(display_spacing), PPR_RANK)
+    set_ordered_child(ppr, node("w:ind", left="0", right="0", firstLine="0", firstLineChars="0"), PPR_RANK)
+    set_ordered_child(ppr, node("w:jc", val="left"), PPR_RANK)
+    package.files[part] = serialize(styles)
+    return center_pos, right_pos
+
+
+def display_tab(package, paragraph, alignment):
+    section = active_sect_pr(package, paragraph)
+    cols = find(section, "w:cols") if section is not None else None
+    if cols is not None and int(cols.get(q("w:num"), "1") or "1") > 1:
+        return node("w:tab")
+    return node("w:ptab", alignment=alignment, relativeTo="margin", leader="none")
+
+
+def tab_children(run):
+    return [child for child in run if child.tag in (q("w:tab"), q("w:ptab"))]
+
+
+def display_tab_run(package, paragraph, alignment):
+    run = node("w:r")
+    run.append(display_tab(package, paragraph, alignment))
+    return run
+
+
+def ensure_leading_tab(package, paragraph):
+    eq_run = next((child for child in paragraph
+                   if child.tag == q("w:r")
+                   and find(child, "w:object/o:OLEObject") is not None), None)
+    if eq_run is None:
+        return
+    leading_tabs = [tab for run in list(paragraph)[:paragraph.index(eq_run)]
+                    if run.tag == q("w:r") for tab in tab_children(run)]
+    centered = display_tab(package, paragraph, "center")
+    if leading_tabs:
+        leading_tabs[0].getparent().replace(leading_tabs[0], centered)
+        for extra in leading_tabs[1:]:
+            extra.getparent().remove(extra)
+    else:
+        eq_run.addprevious(display_tab_run(package, paragraph, "center"))
+
+
+def apply_tab_layout(package, paragraph, style_tabs=None, display_spacing=None):
+    para_tabs = section_tabs(package, paragraph)
+    if style_tabs is None:
+        style_tabs = ensure_display_style(package, *para_tabs, display_spacing=display_spacing)
+    props = ensure_ppr(paragraph)
+    for child in list(props):
+        if xml.QName(child).localname in ("jc", "ind", "spacing", "tabs", "snapToGrid"):
+            props.remove(child)
+    set_ordered_child(props, node("w:pStyle", val=DISPLAY), PPR_RANK)
+    if para_tabs != style_tabs:
+        set_ordered_child(props, build_tabs_element(*para_tabs, clear_positions=style_tabs), PPR_RANK)
+    ensure_leading_tab(package, paragraph)
+    return style_tabs
+
+
+def add_display_layout(package, paragraph, style_tabs=None, display_spacing=None):
+    props = ensure_ppr(paragraph)
+    forbidden = [xml.QName(child).localname for child in props
+                 if xml.QName(child).localname not in DISPLAY_CLEANABLE_PPR]
+    if forbidden:
+        raise ValueError("Use a standalone display marker paragraph without section, list, or frame overrides.")
+    return apply_tab_layout(package, paragraph, style_tabs=style_tabs, display_spacing=display_spacing)
 
 
 def sequence_field(counter):
@@ -502,115 +755,394 @@ def number_fields(paragraph):
     return NumberFields(mode, literals, components)
 
 
-def number_paragraph(equation_paragraph):
+def legacy_equation_table(equation_paragraph):
     table = next(equation_paragraph.iterancestors(q("w:tbl")), None)
-    caption = find(table, "w:tblPr/w:tblCaption") if table is not None else None
+    if table is None:
+        return None
+    rows = table.findall("w:tr", NS)
+    caption = find(table, "w:tblPr/w:tblCaption")
     if caption is not None and caption.get(q("w:val")) == AX_LAYOUT:
-        cells = find(table, "w:tr").findall("w:tc", NS)
+        if rows:
+            cells = rows[0].findall("w:tc", NS)
+            if len(cells) == 3 and equation_paragraph.getparent() is cells[1]:
+                return table, cells
+        return None
+    if len(rows) == 1:
+        cells = rows[0].findall("w:tc", NS)
         if len(cells) == 3 and equation_paragraph.getparent() is cells[1]:
-            return find(cells[2], "w:p")
+            left_p = cells[0].findall("w:p", NS)
+            right_p = find(cells[2], "w:p")
+            left_empty = all(not context(p) and find(p, ".//w:object") is None for p in left_p)
+            if left_empty and not context(equation_paragraph) and right_p is not None and numbered(right_p):
+                return table, cells
+    return None
+
+
+def number_paragraph(equation_paragraph):
+    legacy = legacy_equation_table(equation_paragraph)
+    if legacy is not None:
+        _, cells = legacy
+        return find(cells[2], "w:p")
     return equation_paragraph if numbered(equation_paragraph) else None
 
 
 def set_alignment(paragraph, alignment):
-    props = find(paragraph, "w:pPr")
-    if props is None:
-        props = node("w:pPr")
-        paragraph.insert(0, props)
-    existing = find(props, "w:jc")
-    if existing is not None:
-        existing.set(q("w:val"), alignment)
-    else:
-        alignment_node = node("w:jc", val=alignment)
-        following = {"textDirection", "textAlignment", "textboxTightWrap", "outlineLvl",
-                     "divId", "cnfStyle", "rPr", "sectPr", "pPrChange"}
-        successor = next((child for child in props if xml.QName(child).localname in following), None)
-        if successor is None:
-            props.append(alignment_node)
-        else:
-            successor.addprevious(alignment_node)
+    props = ensure_ppr(paragraph)
+    set_ordered_child(props, node("w:jc", val=alignment), PPR_RANK)
 
 
-def responsive_number(package, paragraph, number):
-    if paragraph is not number:
-        return number
-    if paragraph.getparent() is not package.body or find(paragraph, "w:pPr/w:sectPr") is not None:
-        raise ValueError("Responsive layout requires a standalone main-body equation paragraph.")
-    marker = next(item for item in search(paragraph, "./w:r/w:instrText") if AX_MARK in (item.text or ""))
-    begin = marker.getparent().getprevious()
-    tab = begin.getprevious() if begin is not None else None
-    if (begin is None or find(begin, "w:fldChar") is None
-            or find(begin, "w:fldChar").get(q("w:fldCharType")) != "begin"
-            or tab is None or find(tab, "w:tab") is None):
-        raise ValueError("Could not isolate the right-aligned AxMath number.")
-    prefix = list(paragraph)[:paragraph.index(tab)]
-    if any(child.tag != q("w:pPr") and find(child, "w:tab") is None
-           and find(child, "w:object/o:OLEObject") is None for child in prefix):
-        raise ValueError("Responsive layout requires an equation on its own line.")
-    if (find(paragraph, ".//w:bookmarkStart") is not None
-            or find(paragraph, ".//w:bookmarkEnd") is not None):
-        raise ValueError("Moving an equation with a bookmark to a table requires checking its reference range.")
-    end = paragraph[-1]
-    if find(end, "w:fldChar") is None or find(end, "w:fldChar").get(q("w:fldCharType")) != "end":
-        raise ValueError("Could not locate the closing AxMath number field.")
-    trailing = list(paragraph)[paragraph.index(begin):]
-    right = node("w:p")
-    set_alignment(right, "right")
-    right.extend(trailing)
-    for child in list(paragraph):
-        if find(child, "w:tab") is not None:
-            paragraph.remove(child)
-    set_alignment(paragraph, "center")
-
-    table = node("w:tbl")
-    properties = node("w:tblPr")
-    properties.extend((node("w:tblW", w="5000", type="pct"), node("w:jc", val="left"),
-                       node("w:tblInd", w="0", type="dxa")))
-    borders = node("w:tblBorders")
-    for side in ("top", "left", "bottom", "right", "insideH", "insideV"):
-        borders.append(node("w:" + side, val="nil"))
-    margins = node("w:tblCellMar")
-    for side in ("top", "left", "bottom", "right"):
-        margins.append(node("w:" + side, w="0", type="dxa"))
-    properties.extend((borders, node("w:tblLayout", type="fixed"), margins,
-                       node("w:tblCaption", val=AX_LAYOUT)))
-    grid = node("w:tblGrid")
-    row = node("w:tr")
-    rowprops = node("w:trPr")
-    rowprops.append(node("w:cantSplit"))
-    row.append(rowprops)
-    paragraph.addprevious(table)
-    for pct, content in ((600, node("w:p")), (3800, paragraph), (600, right)):
-        grid.append(node("w:gridCol"))
-        cell = node("w:tc")
-        props = node("w:tcPr")
-        props.extend((node("w:tcW", w=str(pct), type="pct"), node("w:vAlign", val="center")))
-        cell.extend((props, content))
-        row.append(cell)
-    table.extend((properties, grid, row))
-    return right
+def unwrap_equation_table(package, equation_paragraph, style_tabs=None, display_spacing=None):
+    legacy = legacy_equation_table(equation_paragraph)
+    if legacy is None:
+        return equation_paragraph, None
+    table, cells = legacy
+    if table.getparent() is not package.body:
+        raise ValueError("Cannot convert a nested legacy equation table to tab-stop layout.")
+    right = find(cells[2], "w:p")
+    if right is None or not numbered(right):
+        raise ValueError("Legacy equation table is missing its right-aligned number paragraph.")
+    merged = node("w:p")
+    for child in list(equation_paragraph):
+        if child.tag != q("w:pPr") and not tab_children(child):
+            merged.append(child)
+    for child in list(right):
+        if child.tag != q("w:pPr") and not tab_children(child):
+            merged.append(child)
+    table.addprevious(merged)
+    package.body.remove(table)
+    format_tab_display(package, merged, style_tabs=style_tabs, display_spacing=display_spacing)
+    return merged, right
 
 
-def section_marker(paragraph, *, initial=False):
+def format_tab_display(package, paragraph, style_tabs=None, display_spacing=None):
+    if legacy_equation_table(paragraph) is not None:
+        return unwrap_equation_table(package, paragraph, style_tabs=style_tabs, display_spacing=display_spacing)
+    if paragraph.getparent() is not package.body:
+        return paragraph, None
+    if numbered(paragraph):
+        marker = next((item for item in search(paragraph, "./w:r/w:instrText")
+                       if AX_MARK in (item.text or "")), None)
+        if marker is not None:
+            begin = marker.getparent().getprevious()
+            if begin is not None and find(begin, "w:fldChar") is not None:
+                prev = begin.getprevious()
+                tabs = tab_children(prev) if prev is not None and prev.tag == q("w:r") else []
+                right = display_tab(package, paragraph, "right")
+                if tabs:
+                    prev.replace(tabs[-1], right)
+                else:
+                    begin.addprevious(display_tab_run(package, paragraph, "right"))
+    apply_tab_layout(package, paragraph, style_tabs=style_tabs, display_spacing=display_spacing)
+    return paragraph, None
+
+
+def section_marker_runs(*, initial=False):
     label = run_text("Equation Chapter 1 Section 1" if initial else "Equation Section (Next)", "w:instrText")
     props = node("w:rPr")
-    props.append(node("w:rStyle", val="AMEquationSection"))
+    props.append(node("w:rStyle", val=SECTION_STYLE))
     label.insert(0, props)
-    paragraph.extend((
+    runs = [
         run_child("w:fldChar", fldCharType="begin"),
         run_text(r" MACROBUTTON AMEditEquationSection2 ", "w:instrText"),
         label,
         *complex_field(r"SEQ AMEqn \r \h \* MERGEFORMAT"),
         *complex_field(r"SEQ AMSec \r 1 \h \* MERGEFORMAT" if initial else r"SEQ AMSec \h \* MERGEFORMAT"),
-    ))
+    ]
     if initial:
-        paragraph.extend(complex_field(r"SEQ AMChap \r 1 \h \* MERGEFORMAT"))
-    paragraph.append(run_child("w:fldChar", fldCharType="end"))
+        runs.extend(complex_field(r"SEQ AMChap \r 1 \h \* MERGEFORMAT"))
+    runs.append(run_child("w:fldChar", fldCharType="end"))
+    return runs
+
+
+def section_marker(paragraph, *, initial=False):
+    paragraph.extend(section_marker_runs(initial=initial))
 
 
 def section_break(paragraph):
     return any("AMEditEquationSection2" in (value or "") for value in
                search(paragraph, "./w:r/w:instrText/text()"))
+
+
+def parse_styles_index(package):
+    styles = parse(package.files["word/styles.xml"])
+    by_id = {item.get(q("w:styleId")): item for item in styles if item.get(q("w:styleId"))}
+    default_para = next((item.get(q("w:styleId")) for item in styles
+                         if item.get(q("w:type")) == "paragraph" and item.get(q("w:default")) == "1"), None)
+    return styles, by_id, default_para
+
+
+def is_heading_paragraph(by_id, paragraph):
+    if find(paragraph, "w:pPr/w:outlineLvl") is not None:
+        return True
+    style_el = find(paragraph, "w:pPr/w:pStyle")
+    style_id = style_el.get(q("w:val")) if style_el is not None else None
+    visited = set()
+    while style_id and style_id not in visited and style_id in by_id:
+        visited.add(style_id)
+        style = by_id[style_id]
+        if find(style, "w:pPr/w:outlineLvl") is not None:
+            return True
+        name_el = find(style, "w:name")
+        name_val = (name_el.get(q("w:val")) or "").lower() if name_el is not None else ""
+        if name_val.startswith("heading ") or name_val.startswith("toc ") or name_val.startswith("标题"):
+            return True
+        based = find(style, "w:basedOn")
+        style_id = based.get(q("w:val")) if based is not None else None
+    return False
+
+
+def normalize_section_break_runs(paragraph):
+    depth = 0
+    in_section_field = False
+    section_depth = 0
+    for child in list(paragraph):
+        if child.tag != q("w:r"):
+            continue
+        fld = find(child, "w:fldChar")
+        if fld is not None:
+            ftype = fld.get(q("w:fldCharType"))
+            if ftype == "begin":
+                depth += 1
+            elif ftype == "end":
+                if in_section_field and depth == section_depth:
+                    in_section_field = False
+                    section_depth = 0
+                depth = max(0, depth - 1)
+            continue
+        instr = find(child, "w:instrText")
+        text_el = find(child, "w:t")
+        if instr is not None and "AMEditEquationSection2" in (instr.text or ""):
+            in_section_field = True
+            section_depth = depth
+            raw = instr.text or ""
+            match = re.search(r"AMEditEquationSection2\s+(.+)$", raw)
+            if match and match.group(1).strip():
+                prefix_end = match.start(1)
+                instr.text = raw[:prefix_end]
+                instr.set(XML_SPACE, "preserve")
+                label_run = run_text(match.group(1), "w:instrText")
+                label_rpr = ensure_rpr(label_run)
+                set_ordered_child(label_rpr, node("w:rStyle", val=SECTION_STYLE), RPR_RANK)
+                child.addnext(label_run)
+            continue
+        if not in_section_field:
+            continue
+        rpr = find(child, "w:rPr")
+        if rpr is not None:
+            vanish = find(rpr, "w:vanish")
+            if vanish is not None and (vanish.get(q("w:val")) or "").lower() in ("0", "false", "off"):
+                rpr.remove(vanish)
+        if depth == section_depth:
+            content = (instr.text if instr is not None else (text_el.text if text_el is not None else "")) or ""
+            stripped = content.strip()
+            if stripped and not stripped.upper().startswith("SEQ "):
+                rpr = ensure_rpr(child)
+                set_ordered_child(rpr, node("w:rStyle", val=SECTION_STYLE), RPR_RANK)
+                color = find(rpr, "w:color")
+                if color is not None:
+                    rpr.remove(color)
+
+
+def is_standalone_section_break(paragraph):
+    if paragraph.getparent() is None or paragraph.getparent().tag != q("w:body"):
+        return False
+    if not section_break(paragraph) or numbered(paragraph):
+        return False
+    if any(child.tag not in {q("w:pPr"), q("w:r")} for child in paragraph):
+        return False
+    if any(find(paragraph, path) is not None for path in (
+        "w:pPr/w:sectPr", "w:pPr/w:pageBreakBefore",
+        ".//w:object", ".//w:drawing", ".//w:pict", ".//w:br", ".//w:bookmarkStart", ".//w:bookmarkEnd"
+    )):
+        return False
+    # Ignore any text inside MACROBUTTON AMEditEquationSection2; check if outside visible text exists
+    depth = 0
+    for child in paragraph:
+        if child.tag != q("w:r"):
+            continue
+        fld = find(child, "w:fldChar")
+        if fld is not None:
+            ftype = fld.get(q("w:fldCharType"))
+            if ftype == "begin":
+                depth += 1
+            elif ftype == "end":
+                depth = max(0, depth - 1)
+            continue
+        if depth == 0 and any((el.text or "").strip() for el in child.findall("w:t", NS)):
+            return False
+    return True
+
+
+def hide_section_breaks(package):
+    styles, by_id, _ = parse_styles_index(package)
+    sec_paragraphs = [p for p in package.body.iter(q("w:p")) if section_break(p)]
+    if not sec_paragraphs and SECTION_STYLE not in by_id:
+        return 0
+    ensure_section_style(package)
+    styles, by_id, _ = parse_styles_index(package)
+    count = 0
+    for paragraph in sec_paragraphs:
+        normalize_section_break_runs(paragraph)
+        count += 1
+        if not is_standalone_section_break(paragraph):
+            continue
+        nxt = paragraph.getnext()
+        if (nxt is not None and nxt.tag == q("w:p")
+                and not is_heading_paragraph(by_id, nxt)
+                and not section_break(nxt)
+                and kind_of(nxt) == "inline"
+                and bool(context(nxt))):
+            insert_at = 1 if find(nxt, "w:pPr") is not None else 0
+            for child in list(paragraph):
+                if child.tag != q("w:pPr"):
+                    paragraph.remove(child)
+                    nxt.insert(insert_at, child)
+                    insert_at += 1
+            paragraph.getparent().remove(paragraph)
+        else:
+            props = ensure_ppr(paragraph)
+            for tag in ("ind",):
+                old = find(props, f"w:{tag}")
+                if old is not None:
+                    props.remove(old)
+            set_ordered_child(props, node("w:snapToGrid", val="0"), PPR_RANK)
+            set_ordered_child(props, node("w:spacing", before="0", after="0", line="20", lineRule="exact"), PPR_RANK)
+    return count
+
+
+def inline_equation_max_dya(paragraph):
+    max_dya = 0
+    for run in paragraph.xpath("./w:r[w:object/o:OLEObject[@ProgID=$prog and @Type='Embed']]",
+                               namespaces=NS, prog=PROGID):
+        obj, shape, _, _ = object_parts(run)
+        dya = 0
+        style_attr = shape.get("style") or ""
+        match = SHAPE_HEIGHT_PT.search(style_attr)
+        if match:
+            dya = round(float(match.group(1)) * 20)
+        elif obj.get(q("w:dyaOrig")):
+            dya = int(obj.get(q("w:dyaOrig")))
+        if dya > max_dya:
+            max_dya = dya
+    return max_dya
+
+
+def resolve_paragraph_metrics(package, styles_root, by_id, default_para, paragraph):
+    ppr_chain = []
+    rpr_chain = []
+    direct_ppr = find(paragraph, "w:pPr")
+    if direct_ppr is not None:
+        ppr_chain.append(direct_ppr)
+        direct_rpr = find(direct_ppr, "w:rPr")
+        if direct_rpr is not None:
+            rpr_chain.append(direct_rpr)
+    style_el = find(direct_ppr, "w:pStyle") if direct_ppr is not None else None
+    style_id = style_el.get(q("w:val")) if style_el is not None else default_para
+    visited = set()
+    while style_id and style_id not in visited and style_id in by_id:
+        visited.add(style_id)
+        style = by_id[style_id]
+        sppr = find(style, "w:pPr")
+        if sppr is not None:
+            ppr_chain.append(sppr)
+        srpr = find(style, "w:rPr")
+        if srpr is not None:
+            rpr_chain.append(srpr)
+        based = find(style, "w:basedOn")
+        style_id = based.get(q("w:val")) if based is not None else None
+    doc_defaults = find(styles_root, "w:docDefaults")
+    if doc_defaults is not None:
+        dppr = find(doc_defaults, "w:pPrDefault/w:pPr")
+        if dppr is not None:
+            ppr_chain.append(dppr)
+        drpr = find(doc_defaults, "w:rPrDefault/w:rPr")
+        if drpr is not None:
+            rpr_chain.append(drpr)
+
+    line_val = None
+    line_rule = None
+    snap_to_grid = None
+    for ppr in ppr_chain:
+        if line_val is None:
+            sp = find(ppr, "w:spacing")
+            if sp is not None and sp.get(q("w:line")) is not None:
+                line_val = int(sp.get(q("w:line")))
+                line_rule = sp.get(q("w:lineRule")) or "auto"
+        if snap_to_grid is None:
+            sg = find(ppr, "w:snapToGrid")
+            if sg is not None:
+                val = sg.get(q("w:val"))
+                snap_to_grid = val is None or val.lower() not in ("0", "false", "off")
+    if snap_to_grid is None:
+        snap_to_grid = True
+    if line_rule is None:
+        line_rule = "auto"
+
+    font_half_pts = 24
+    for rpr in rpr_chain:
+        sz = find(rpr, "w:sz")
+        if sz is not None and sz.get(q("w:val")):
+            font_half_pts = int(sz.get(q("w:val")))
+            break
+
+    sect = active_sect_pr(package, paragraph)
+    doc_grid = find(sect, "w:docGrid") if sect is not None else None
+    grid_type = doc_grid.get(q("w:type")) if doc_grid is not None else None
+    line_pitch = int(doc_grid.get(q("w:linePitch"), "0") or "0") if doc_grid is not None else 0
+    has_lines_grid = grid_type in ("lines", "linesAndChars") and line_pitch > 0
+
+    if line_rule == "exact":
+        return line_val, has_lines_grid, "exact"
+    if line_rule == "atLeast" and line_val:
+        return line_val, has_lines_grid, "atLeast"
+    eff_line = line_val if line_val is not None else 240
+    if has_lines_grid and snap_to_grid:
+        normal_dxa = round(line_pitch * (eff_line / 240.0))
+    elif eff_line > 240:
+        normal_dxa = round(font_half_pts * 10 * 1.15 * (eff_line / 240.0))
+    else:
+        normal_dxa = None
+    return normal_dxa, has_lines_grid, "auto"
+
+
+def preserve_inline_spacing(package, target_paragraphs):
+    styles_root, by_id, default_para = parse_styles_index(package)
+    adjusted = 0
+    seen = set()
+    for paragraph in target_paragraphs:
+        if paragraph in seen or paragraph.getparent() is None:
+            continue
+        seen.add(paragraph)
+        if kind_of(paragraph) != "inline" or not context(paragraph):
+            continue
+        max_dya = inline_equation_max_dya(paragraph)
+        if max_dya <= 0:
+            continue
+        normal_dxa, has_grid, existing_rule = resolve_paragraph_metrics(
+            package, styles_root, by_id, default_para, paragraph
+        )
+        if existing_rule == "exact" and (normal_dxa is None or max_dya <= normal_dxa + 24):
+            continue
+        if not has_grid and normal_dxa is None:
+            continue
+        changed = False
+        props = ensure_ppr(paragraph)
+        if has_grid:
+            set_ordered_child(props, node("w:snapToGrid", val="0"), PPR_RANK)
+            changed = True
+        fits = normal_dxa is not None and max_dya <= normal_dxa + 24
+        if fits or existing_rule == "exact":
+            existing_sp = find(props, "w:spacing")
+            new_sp = node("w:spacing", line=str(normal_dxa), lineRule="exact" if fits else "atLeast")
+            if existing_sp is not None:
+                for attr_key, attr_val in existing_sp.attrib.items():
+                    if xml.QName(attr_key).localname not in ("line", "lineRule"):
+                        new_sp.set(attr_key, attr_val)
+            set_ordered_child(props, new_sp, PPR_RANK)
+            changed = True
+        if changed:
+            adjusted += 1
+    return adjusted
 
 
 def configure_resets(package, mode):
@@ -751,6 +1283,9 @@ class Edit:
     span: object = None
     profile: str | None = None
     font: str | None = None
+    tex: str | None = None
+    font_pt: float | None = None
+    verified_tex: str | None = None
 
 
 def marker_location(paragraphs, marker, inline=False):
@@ -772,6 +1307,74 @@ def marker_location(paragraphs, marker, inline=False):
     return paragraph, span
 
 
+def formula_source(package, op, donors, plan_dir):
+    if "tex" in op:
+        if "donor" in op or "equation" in op:
+            raise ValueError("Select either TeX or an existing donor for this operation.")
+        if not isinstance(op["tex"], str):
+            raise ValueError("A new formula requires a TeX string.")
+        font_pt = op.get("font_pt", 11)
+        if not isinstance(font_pt, (int, float)) or isinstance(font_pt, bool) or not 1 <= font_pt <= 100:
+            raise ValueError("font_pt must be a number between 1 and 100.")
+        return None, op["tex"], font_pt
+    if "font_pt" in op:
+        raise ValueError("font_pt applies to formulas generated from TeX.")
+    donor_path = op.get("donor")
+    if donor_path is not None and (not isinstance(donor_path, str)
+                                   or Path(donor_path).suffix.lower() != ".docx"):
+        raise ValueError("Donor must be a .docx path relative to the plan or an absolute path.")
+    donor_index = op.get("equation")
+    if type(donor_index) is not int or donor_index < 1:
+        raise ValueError("Each operation needs TeX or a 1-based donor equation index.")
+    donor = package
+    if donor_path is not None:
+        path = (plan_dir / donor_path).resolve()
+        if path not in donors:
+            donors[path] = Package(path)
+        donor = donors[path]
+    equations = donor.equations()
+    if donor_index > len(equations):
+        raise ValueError(f"Donor equation {donor_index} is outside the available range.")
+    return donor.asset(equations[donor_index - 1]), None, None
+
+
+def materialize_new_equations(edits):
+    pending = [(index, edit) for index, edit in enumerate(edits, 1) if edit.tex is not None]
+    if not pending:
+        return []
+    if not registered_axmath():
+        raise RuntimeError("Generating new AxMath objects requires Windows Word, registered AxMath, and pywin32.")
+    from axmath_ole import export_objects, generate_objects
+    from axmath_tex import prepare_import_tex, verify_import_tex
+
+    formulas = []
+    for index, edit in pending:
+        try:
+            tex = prepare_import_tex(edit.tex, edit.kind)
+        except ValueError as exc:
+            raise ValueError(f"Operation {index}: {exc}") from exc
+        formulas.append({"tex": tex, "font_pt": edit.font_pt, "inline": edit.kind == "inline"})
+    data, warnings = generate_objects(formulas)
+    with tempfile.TemporaryDirectory(prefix="axmath-donor-") as scratch:
+        path = Path(scratch) / "donor.docx"
+        path.write_bytes(data)
+        donor = Package(path)
+    runs = donor.equations()
+    if len(runs) != len(pending):
+        raise RuntimeError("The generated donor does not match the number of planned formulas.")
+    assets = [donor.asset(run) for run in runs]
+    raw, export_warnings = export_objects((i, asset.embedding) for i, asset in enumerate(assets, 1))
+    for (index, edit), formula, asset, actual in zip(pending, formulas, assets, raw, strict=True):
+        try:
+            verify_import_tex(formula["tex"], actual, edit.kind)
+        except ValueError as exc:
+            raise ValueError(f"Operation {index}: {exc}") from exc
+        edit.asset = asset
+        edit.verified_tex = actual
+    return warnings + export_warnings
+
+
+
 def plan_edits(package, operations, plan_dir, default_mode, forced_mode):
     if any(name.startswith("_xmlsignatures/") for name in package.files):
         raise ValueError("Editing would invalidate the document's signature.")
@@ -781,103 +1384,123 @@ def plan_edits(package, operations, plan_dir, default_mode, forced_mode):
     paragraphs = list(package.body.iter(q("w:p")))
     examples = {p for p in paragraphs if numbered(p)}
     used = set()
+    occupied = {}
+    _, styles, _ = parse_styles_index(package)
     donors = {}
     edits = []
     for op in operations:
         if isinstance(op, dict) and set(op) == {"section_break"}:
-            paragraph, _ = marker_location(paragraphs, op["section_break"])
-            if paragraph in used or find(paragraph, "w:pPr/w:sectPr") is not None:
-                raise ValueError("Use a separate marker paragraph for an AxMath section break.")
+            paragraph, span = marker_location(paragraphs, op["section_break"], inline=True)
+            if paragraph.getparent() is not package.body or is_heading_paragraph(styles, paragraph):
+                raise ValueError("Place an AxMath section marker in a normal body paragraph.")
+            if paragraph in used:
+                raise ValueError("Only one section marker can be placed in a paragraph.")
             used.add(paragraph)
-            edits.append(Edit(None, paragraph, "section-break"))
-            continue
-        if not isinstance(op, dict) or set(op) - {"donor", "equation", "replace", "marker", "kind"}:
-            raise ValueError("Unknown operation keys.")
-        donor_path = op.get("donor")
-        if donor_path is not None and (not isinstance(donor_path, str)
-                                       or Path(donor_path).suffix.lower() != ".docx"):
-            raise ValueError("Donor must be a .docx path relative to the plan or an absolute path.")
-        donor_index = op.get("equation")
-        if type(donor_index) is not int or donor_index < 1:
-            raise ValueError("Each operation needs a 1-based donor equation index.")
-        donor = package
-        if donor_path is not None:
-            path = (plan_dir / donor_path).resolve()
-            if path not in donors:
-                donors[path] = Package(path)
-            donor = donors[path]
-        donor_equations = donor.equations()
-        if donor_index > len(donor_equations):
-            raise ValueError(f"Donor equation {donor_index} is outside the available range.")
-        asset = donor.asset(donor_equations[donor_index - 1])
-        if "replace" in op:
-            index = op["replace"]
-            if "marker" in op or "kind" in op or type(index) is not int or not 1 <= index <= len(equations):
-                raise ValueError("Replacement requires a valid original AxMath index and an equation donor.")
-            old = equations[index - 1]
-            object_parts(old)
-            if set(old) - {find(old, "w:rPr"), find(old, "w:object")}:
-                raise ValueError("Replacement requires an equation in a dedicated Word run.")
-            paragraph = old.getparent()
-            edit = Edit(asset, paragraph, kind_of(paragraph), old=old)
-            key = old
+            edit = Edit(None, paragraph, "section-break", span=span)
         else:
-            marker = op.get("marker")
-            kind = op.get("kind")
-            if not isinstance(marker, str) or not marker or kind not in ("inline", "display", "numbered"):
-                raise ValueError("Insertion requires a marker and kind inline, display or numbered.")
-            paragraph, span = marker_location(paragraphs, marker, inline=(kind == "inline"))
-            profile = None
-            font = None
-            if kind == "numbered":
-                pos = paragraphs.index(paragraph)
-                near = next((p for p in reversed(paragraphs[:pos]) if p in examples), None)
-                if near is None:
-                    near = next((p for p in paragraphs[pos+1:] if p in examples), None)
-                fields = number_fields(near) if near is not None else None
-                profile = forced_mode or (fields.mode if fields else default_mode)
-                font = previous_number_font(fields) if fields else None
-            edit = Edit(asset, paragraph, kind, span=span, profile=profile, font=font)
-            key = paragraph
-        if key in used:
-            raise ValueError("Use one insertion per original paragraph and one replacement per equation.")
+            if not isinstance(op, dict) or set(op) - {"donor", "equation", "tex", "font_pt", "replace", "marker", "kind"}:
+                raise ValueError("Unknown operation keys.")
+            asset, tex, font_pt = formula_source(package, op, donors, plan_dir)
+            if "replace" in op:
+                index = op["replace"]
+                if "marker" in op or "kind" in op or type(index) is not int or not 1 <= index <= len(equations):
+                    raise ValueError("Replacement requires a valid original AxMath index.")
+                old = equations[index - 1]
+                object_parts(old)
+                if set(old) - {find(old, "w:rPr"), find(old, "w:object")}:
+                    raise ValueError("Replacement requires an equation in a dedicated Word run.")
+                paragraph = old.getparent()
+                edit = Edit(asset, paragraph, kind_of(paragraph), old=old, tex=tex, font_pt=font_pt)
+                if old in used:
+                    raise ValueError("Use one replacement per equation.")
+                used.add(old)
+            else:
+                marker = op.get("marker")
+                kind = op.get("kind")
+                if not isinstance(marker, str) or not marker or kind not in ("inline", "display", "numbered"):
+                    raise ValueError("Insertion requires a marker and kind inline, display or numbered.")
+                paragraph, span = marker_location(paragraphs, marker, inline=(kind == "inline"))
+                profile = None
+                font = None
+                if kind == "numbered":
+                    pos = paragraphs.index(paragraph)
+                    near = next((p for p in reversed(paragraphs[:pos]) if p in examples), None)
+                    if near is None:
+                        near = next((p for p in paragraphs[pos+1:] if p in examples), None)
+                    fields = number_fields(near) if near is not None else None
+                    profile = forced_mode or (fields.mode if fields else default_mode)
+                    font = previous_number_font(fields) if fields else None
+                edit = Edit(asset, paragraph, kind, span=span, profile=profile, font=font,
+                            tex=tex, font_pt=font_pt)
+        for item, start, end in edit.span or ():
+            ranges = occupied.setdefault(item, [])
+            if any(start < right and end > left for left, right in ranges):
+                raise ValueError("Planned placeholder ranges overlap.")
+            ranges.append((start, end))
         if any(xml.QName(parent).localname in {"ins", "del", "moveFrom", "moveTo", "sdt"}
-               for parent in paragraph.iterancestors()):
+               for parent in edit.paragraph.iterancestors()):
             raise ValueError("Tracked or content-controlled equation targets are unsupported.")
-        used.add(key)
         edits.append(edit)
     return edits
 
 
 
+def validate_display_spacing(value):
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) - {"before_lines", "after_lines", "before_pt", "after_pt"}:
+        raise ValueError("display_spacing accepts before_lines, after_lines, before_pt, and after_pt.")
+    if "before_lines" in value and "before_pt" in value:
+        raise ValueError("Specify either before_lines or before_pt, not both.")
+    if "after_lines" in value and "after_pt" in value:
+        raise ValueError("Specify either after_lines or after_pt, not both.")
+    for key, num in value.items():
+        if isinstance(num, bool) or not isinstance(num, (int, float)) or num < 0:
+            raise ValueError(f"display_spacing.{key} must be a nonnegative number.")
+    return value
+
+
 def read_plan(value):
     if isinstance(value, list) and value:
-        return value, {}
-    if not isinstance(value, dict) or set(value) - {"operations", "numbering"}:
-        raise ValueError("Use an operation array or an object with operations and numbering.")
+        return value, {}, "preserve", True, None
+    allowed = {"operations", "numbering", "inline_spacing", "hide_section_breaks", "display_spacing"}
+    if not isinstance(value, dict) or set(value) - allowed:
+        raise ValueError("Use an operation array or an object with operations, numbering, inline_spacing, display_spacing, or hide_section_breaks.")
     operations = value.get("operations", [])
     settings = value.get("numbering", {})
-    if not isinstance(operations, list) or not isinstance(settings, dict) or not (operations or settings):
-        raise ValueError("The plan must contain operations or numbering settings.")
+    inline_spacing = value.get("inline_spacing", "preserve")
+    hide_sections = value.get("hide_section_breaks", True)
+    display_spacing = validate_display_spacing(value.get("display_spacing"))
+    if (not isinstance(operations, list) or not isinstance(settings, dict)
+            or not (operations or settings or "inline_spacing" in value
+                    or "hide_section_breaks" in value or "display_spacing" in value)):
+        raise ValueError("The plan must contain operations or layout/numbering settings.")
     if set(settings) - {"format", "font", "layout"}:
         raise ValueError("Unknown numbering settings.")
     if "format" in settings and (not isinstance(settings["format"], str)
                                  or settings["format"] not in AXMATH_FORMATS):
         raise ValueError("Numbering format must be section-dot, section-dash, or continuous.")
-    if "layout" in settings and settings["layout"] != "responsive":
-        raise ValueError("The supported numbering layout is responsive.")
+    if "layout" in settings and settings["layout"] not in LAYOUT_MODES:
+        raise ValueError("Supported numbering layout values are tabs (or responsive alias).")
     if "font" in settings and (not isinstance(settings["font"], str) or not settings["font"].strip()):
         raise ValueError("Specify a nonempty Word font family name.")
-    return operations, settings
+    if inline_spacing not in INLINE_SPACING_MODES:
+        raise ValueError("inline_spacing must be preserve, all, or off.")
+    if not isinstance(hide_sections, bool):
+        raise ValueError("hide_section_breaks must be a boolean.")
+    return operations, settings, inline_spacing, hide_sections, display_spacing
 
 
 def run_apply(source, plan, output):
     if source.resolve() == output.resolve() or output.exists() or not output.parent.is_dir():
         raise ValueError("Use a new output path in an existing directory.")
     package = Package(source)
-    operations, settings = read_plan(json.loads(plan.read_text(encoding="utf-8-sig")))
+    operations, settings, inline_spacing, hide_sections, display_spacing = read_plan(
+        json.loads(plan.read_text(encoding="utf-8-sig"))
+    )
     mode = settings.get("format")
     font = settings.get("font")
+    layout_mode = settings.get("layout")
     paragraphs = list(package.body.iter(q("w:p")))
     original_numbers = [p for p in paragraphs if numbered(p)]
     section_requested = any(isinstance(op, dict) and "section_break" in op for op in operations)
@@ -886,35 +1509,69 @@ def run_apply(source, plan, output):
     edits = plan_edits(package, operations, plan.resolve().parent, default_mode, mode)
     refresh = bool(mode or section_requested or any(edit.kind == "numbered" for edit in edits))
     previous = {p: number_fields(p).cached() for p in original_numbers} if refresh else {}
-    completed = []
-    for edit in edits:
+    generation_warnings = materialize_new_equations(edits)
+    completed = {}
+    style_tabs = None
+    inline_touched = []
+    first_section_exists = any(section_break(p) for p in paragraphs)
+    section_edits_in_order = [edit for edit in edits if edit.kind == "section-break"]
+    first_new_section = (min(section_edits_in_order, key=lambda e: paragraphs.index(e.paragraph))
+                         if section_edits_in_order and not first_section_exists else None)
+
+    paragraph_order = {paragraph: order for order, paragraph in enumerate(paragraphs)}
+
+    def edit_order(pair):
+        _, edit = pair
+        if edit.span:
+            item, start, _ = edit.span[0]
+            return paragraph_order[edit.paragraph], -edit.paragraph.index(item.getparent()), -start
+        return paragraph_order[edit.paragraph], 0, 0
+
+    for index, edit in sorted(enumerate(edits, 1), key=edit_order):
         if edit.kind == "section-break":
-            for child in list(edit.paragraph):
-                if child.tag != q("w:pPr"):
-                    edit.paragraph.remove(child)
-            ensure_style(package, "AMEquationSection", "character")
-            section_marker(edit.paragraph)
+            ensure_section_style(package)
+            is_initial = (edit is first_new_section)
+            runs = section_marker_runs(initial=is_initial)
+            if edit.span is not None:
+                replace_marker_runs(edit.span, runs)
+            else:
+                for child in list(edit.paragraph):
+                    if child.tag != q("w:pPr"):
+                        edit.paragraph.remove(child)
+                edit.paragraph.extend(runs)
             continue
         run = package.put(edit.asset, edit.old)
         if edit.old is None:
             replace_marker(edit.span, run)
             if edit.kind != "inline":
-                add_display_layout(package, edit.paragraph)
+                style_tabs = add_display_layout(
+                    package, edit.paragraph, style_tabs=style_tabs, display_spacing=display_spacing
+                )
+            else:
+                inline_touched.append(edit.paragraph)
             if edit.kind == "numbered":
-                edit.paragraph.append(run_child("w:tab"))
+                edit.paragraph.append(display_tab_run(package, edit.paragraph, "right"))
                 edit.paragraph.extend(number_runs(edit.profile))
-                new_number = responsive_number(package, edit.paragraph, edit.paragraph)
                 if edit.font:
-                    set_number_font(number_fields(new_number), edit.font)
-        completed.append({"kind": edit.kind, "object_sha256": hashlib.sha256(edit.asset.embedding).hexdigest()})
+                    set_number_font(number_fields(edit.paragraph), edit.font)
+        elif edit.kind == "inline":
+            inline_touched.append(edit.paragraph)
+        completed[index] = {"kind": edit.kind, "object_sha256": hashlib.sha256(edit.asset.embedding).hexdigest()}
+        if edit.verified_tex is not None:
+            completed[index]["verified_tex"] = edit.verified_tex
 
-    if settings.get("layout") == "responsive":
-        for paragraph in dict.fromkeys(run.getparent() for run in package.equations()):
-            number = number_paragraph(paragraph)
-            if number is not None:
-                moved = responsive_number(package, paragraph, number)
-                if number in previous and number is not moved:
-                    previous[moved] = previous.pop(number)
+    if layout_mode in LAYOUT_MODES or display_spacing is not None:
+        for paragraph in list(dict.fromkeys(run.getparent() for run in package.equations())):
+            if kind_of(paragraph) in ("display", "numbered") or legacy_equation_table(paragraph) is not None:
+                if style_tabs is None:
+                    style_tabs = ensure_display_style(
+                        package, *section_tabs(package, paragraph), display_spacing=display_spacing
+                    )
+                moved, old_number = format_tab_display(
+                    package, paragraph, style_tabs=style_tabs, display_spacing=display_spacing
+                )
+                if old_number is not None and old_number in previous:
+                    previous[moved] = previous.pop(old_number)
     if mode or font:
         for paragraph in package.body.iter(q("w:p")):
             if numbered(paragraph):
@@ -923,7 +1580,7 @@ def run_apply(source, plan, output):
 
     if refresh:
         if any(number_fields(p).mode in SEPARATORS for p in package.body.iter(q("w:p")) if numbered(p)):
-            ensure_style(package, "AMEquationSection", "character")
+            ensure_section_style(package)
             ensure_initial_section(package)
         refresh_mode = mode
         if refresh_mode is None:
@@ -936,6 +1593,16 @@ def run_apply(source, plan, output):
         if refresh_mode:
             configure_resets(package, refresh_mode)
         refresh_numbers(package, previous)
+
+    hidden_sections = hide_section_breaks(package) if hide_sections else 0
+    if inline_spacing == "all" or (inline_spacing == "preserve" and layout_mode in LAYOUT_MODES):
+        inline_targets = list(dict.fromkeys(run.getparent() for run in package.equations()))
+        inline_adjusted = preserve_inline_spacing(package, inline_targets)
+    elif inline_spacing == "preserve":
+        inline_adjusted = preserve_inline_spacing(package, inline_touched)
+    else:
+        inline_adjusted = 0
+
     if section_requested or (refresh and any(section_break(p) for p in package.body.iter(q("w:p")))):
         set_custom_property(package, "AMEquationSection", "1")
     formats = {number_fields(p).mode for p in package.body.iter(q("w:p")) if numbered(p)} if refresh else set()
@@ -945,8 +1612,11 @@ def run_apply(source, plan, output):
         set_custom_property(package, "AMCustomEquationNumber", "1" if document_mode == DASH else None)
 
     package.save(output)
-    return {"output": str(output), "equations": completed,
+    return {"output": str(output), "equations": [completed[i] for i in sorted(completed)],
+            "generation_warnings": generation_warnings,
             "section_breaks": sum(edit.kind == "section-break" for edit in edits),
+            "hidden_section_breaks": hidden_sections,
+            "inline_spacing_adjusted": inline_adjusted,
             "numbers": [number_fields(p).cached() for p in package.body.iter(q("w:p"))
                         if numbered(p)] if refresh or settings else None}
 
@@ -1002,33 +1672,127 @@ def validate_result_paths(source, output, report=None):
         raise ValueError("Export outputs must be new files in existing directories.")
 
 
-def export_tex(source, indexes, output, report):
-    from axmath_ole import export_objects
+def registered_axmath():
+    if sys.platform != "win32":
+        return False
+    import importlib.util
+    import winreg
+
+    if importlib.util.find_spec("pythoncom") is None:
+        return False
+    server = r"CLSID\{B18C2BCC-4E79-436A-A2A5-A7F8D25A9A28}\LocalServer32"
+    for flags in (winreg.KEY_READ, winreg.KEY_READ | winreg.KEY_WOW64_32KEY):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, server, 0, flags):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def selected_indexes(equations, indexes):
+    selected = indexes or list(range(1, len(equations) + 1))
+    if (not selected or len(set(selected)) != len(selected)
+            or any(index < 1 or index > len(equations) for index in selected)):
+        raise ValueError("Select unique equation indexes from the list command.")
+    return selected
+
+
+def preview_files(source, indexes, directory):
+    package = Package(source)
+    equations = package.equations()
+    selected = selected_indexes(equations, indexes)
+    items = []
+    for index in selected:
+        _, _, _, image = object_parts(equations[index - 1])
+        part = package.target(image.get(q("r:id")), "image")
+        suffix = PurePosixPath(part).suffix.lower()
+        if suffix not in (".wmf", ".emf", ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".svg"):
+            raise ValueError(f"Equation {index}: unsupported preview file format.")
+        items.append((index, suffix, package.files[part]))
+    directory.mkdir()
+    results = []
+    for index, suffix, content in items:
+        path = directory / f"equation-{index:04d}{suffix}"
+        with path.open("xb") as target:
+            target.write(content)
+        results.append({"index": index, "preview": str(path)})
+    return {"source": str(source), "equations": results}
+
+
+def offline_dependency_available():
+    from importlib.util import find_spec
+
+    return find_spec("olefile") is not None
+
+
+def export_tex(source, indexes, output, report, backend="auto"):
     from axmath_tex import normalized_tex
 
     validate_result_paths(source, output, report)
     package = Package(source)
     equations = package.equations()
     inventory = run_list(source, package)
-    selected = indexes or list(range(1, len(equations) + 1))
-    if (not selected or len(set(selected)) != len(selected)
-            or any(index < 1 or index > len(equations) for index in selected)):
-        raise ValueError("Select unique equation indexes from the list command.")
+    selected = selected_indexes(equations, indexes)
+    auto = backend == "auto"
+    if auto:
+        backend = "ole" if registered_axmath() else "offline"
     objects = []
     for index in selected:
         _, _, ole, _ = object_parts(equations[index - 1])
         payload = package.files[package.target(ole.get(q("r:id")), "oleObject")]
         objects.append((index, payload))
-    raw, warnings = export_objects(objects)
+
     records = []
-    for index, tex in zip(selected, raw, strict=True):
-        record = inventory[index - 1]
-        records.append({**record, **normalized_tex(tex, record["kind"])})
-    result = {"source": str(source), "output": str(output) if output else None,
+    warnings = []
+    if backend == "ole":
+        from axmath_ole import export_objects
+
+        try:
+            raw, warnings = export_objects(objects)
+        except (RuntimeError, TimeoutError, OSError) as exc:
+            if not auto:
+                raise
+            if not offline_dependency_available():
+                raise RuntimeError(f"{exc} Install olefile or use a working AxMath OLE environment.") from exc
+            warnings = [f"AxMath OLE was unavailable; used offline reconstruction. {exc}"]
+            backend = "offline"
+        else:
+            for index, tex in zip(selected, raw, strict=True):
+                record = inventory[index - 1]
+                records.append({**record, **normalized_tex(tex, record["kind"])})
+    if backend == "offline":
+        try:
+            import olefile
+        except ModuleNotFoundError as exc:
+            raise RuntimeError("Offline AxMath export requires the olefile package (pip install olefile).") from exc
+        from axmath_native import UnsupportedEquation, reconstruct_tex
+
+        for index, payload in objects:
+            record = inventory[index - 1]
+            try:
+                reconstructed = reconstruct_tex(olefile, payload)
+            except UnsupportedEquation as exc:
+                records.append({**record, "tex": None, "raw_tex": None, "status": "unsupported",
+                                "reconstructed_tex": None, "repairs": [], "warnings": [str(exc)]})
+            else:
+                normalized = normalized_tex(reconstructed, record["kind"])
+                records.append({**record, **normalized, "raw_tex": None, "status": "reconstructed",
+                                "reconstructed_tex": reconstructed})
+        failed = [row["index"] for row in records if row["status"] == "unsupported"]
+        if failed:
+            warnings.append(f"{len(failed)} equation(s) use unsupported storage. "
+                            "Use extract-previews to inspect those equations or export them with AxMath.")
+
+    result = {"source": str(source), "output": str(output) if output else None, "backend": backend,
               "equations": records, "warnings": warnings}
-    write_result(output, "\n\n".join(record["tex"] for record in records) + "\n")
+    text = "\n\n".join(row["tex"] or f"% AxMath equation {row['index']} could not be reconstructed."
+                       for row in records)
+    write_result(output, text + "\n")
     write_result(report, json.dumps(result, ensure_ascii=False, indent=2) + "\n")
     return result
+
+
 
 
 def normalize_tex(source, kind, output):
@@ -1045,7 +1809,7 @@ def normalize_tex(source, kind, output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("list", "apply", "export-tex", "normalize-tex"):
+    for name in ("list", "apply", "export-tex", "normalize-tex", "extract-previews"):
         command = sub.add_parser(name)
         command.add_argument("source", type=Path)
         if name == "apply":
@@ -1053,9 +1817,14 @@ def main():
             command.add_argument("--output", type=Path, required=True)
         if name in ("export-tex", "normalize-tex"):
             command.add_argument("--output", type=Path)
-        if name == "export-tex":
+        if name in ("export-tex", "extract-previews"):
             command.add_argument("indexes", type=int, nargs="*")
+        if name == "export-tex":
             command.add_argument("--report", type=Path)
+            command.add_argument("--backend", choices=("auto", "ole", "offline"), default="auto",
+                                 help="Choose AxMath OLE or built-in storage reconstruction.")
+        if name == "extract-previews":
+            command.add_argument("--output-dir", type=Path, required=True)
         if name == "normalize-tex":
             command.add_argument("--kind", choices=("inline", "display"))
     args = parser.parse_args()
@@ -1065,9 +1834,11 @@ def main():
         if args.command == "list":
             result = run_list(args.source)
         elif args.command == "export-tex":
-            result = export_tex(args.source, args.indexes, args.output, args.report)
+            result = export_tex(args.source, args.indexes, args.output, args.report, args.backend)
         elif args.command == "normalize-tex":
             result = normalize_tex(args.source, args.kind, args.output)
+        elif args.command == "extract-previews":
+            result = preview_files(args.source, args.indexes, args.output_dir)
         else:
             if args.output.suffix.lower() != ".docx":
                 raise ValueError("Expected a .docx output.")

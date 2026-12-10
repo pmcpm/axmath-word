@@ -1,11 +1,11 @@
 {
   "name": "axmath-word",
   "displayName": "AxMath Word",
-  "version": "1.0.0",
-  "description": "Insert, replace, list, renumber, and export native editable AxMath equations in Word (.docx) offline, with section numbering, margin-responsive layout, and LaTeX alignment repair.",
+  "version": "1.2.0",
+  "description": "Edit and renumber native AxMath equations, generate new editable objects from TeX, and export supported Word equations without AxMath.",
   "suggestedPrompts": [
-    "列出这个 Word 文档里的所有 AxMath 公式及其编号和上下文",
-    "按分节点号格式重排文档中的 AxMath 公式编号并改为 Times New Roman 与自适应页边距布局",
-    "从这个 Word 文档导出所有 AxMath 公式为规范 LaTeX 代码并修复对齐环境"
+    "从 TeX 后台生成缺少的原生 AxMath 公式并插入 Word",
+    "无需 AxMath，从这个 Word 文档离线导出公式为 LaTeX",
+    "重排 AxMath 公式编号并改为 Times New Roman，保持公式居中和编号靠右"
   ]
 }

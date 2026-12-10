@@ -204,3 +204,52 @@ def normalized_tex(raw, kind=None):
     else:
         wrapped = "\\[\n" + core.replace("\t", " ") + "\n\\]"
     return {"raw_tex": raw, "tex": wrapped, "repairs": repairs, "warnings": list(dict.fromkeys(warnings))}
+
+
+# AxMath consumes the first atom after a large operator as its operand.
+NARY_SCRIPTED_LETTER = re.compile(
+    r"(\\(?:i?i?int|oint|sum|prod|coprod)(?![A-Za-z])"
+    r"(?:\s*[_^]\s*(?:\{[^{}]+\}|\\[A-Za-z]+|[^{}\\\s]))*\s*)"
+    r"([A-Za-z])((?:\s*[_^]\s*(?:\{[^{}]+\}|\\[A-Za-z]+|[A-Za-z0-9]))+)"
+)
+TOKEN = re.compile(r"\\[A-Za-z@]+|\\.|[^\s]")
+IMPORT_ALIASES = {
+    r"\dfrac": r"\frac", r"\tfrac": r"\frac", r"\mathrm": r"\text",
+    r"\le": r"\leq", r"\ge": r"\geq", r"\ne": r"\neq",
+    r"\to": r"\rightarrow", r"\mid": "|",
+}
+COSMETIC = {r"\left", r"\right", r"\,", r"\:", r"\;", r"\!", r"\quad", r"\qquad", r"\ "}
+DIGIT_FRACTION = re.compile(r"\\(frac|dfrac|tfrac)\s*([0-9])\s*([0-9])")
+SINGLE_ATOM = re.compile(r"\{(\\[A-Za-z@]+|[A-Za-z0-9])\}")
+
+
+def prepare_import_tex(raw, kind):
+    normalized = normalized_tex(raw, kind)
+    if normalized["warnings"]:
+        raise ValueError(" ".join(normalized["warnings"]))
+    core, _ = unwrap(normalized["tex"])
+    if not core:
+        raise ValueError("New formula TeX is empty.")
+    if not re.search(r"\\(?:text|mbox|verb)(?![A-Za-z])|%", core):
+        core = NARY_SCRIPTED_LETTER.sub(lambda m: m[1] + "{" + m[2] + m[3] + "}", core)
+        core = DIGIT_FRACTION.sub(lambda m: "\\" + m[1] + "{" + m[2] + "}{" + m[3] + "}", core)
+    return core
+
+
+def verification_tokens(tex, kind):
+    normalized = normalized_tex(tex, kind)
+    if normalized["warnings"]:
+        raise ValueError(" ".join(normalized["warnings"]))
+    core, _ = unwrap(normalized["tex"])
+    core = SINGLE_ATOM.sub(lambda match: " " + match[1] + " ", core)
+    return [IMPORT_ALIASES.get(part, part) for part in TOKEN.findall(core) if part not in COSMETIC]
+
+
+def verify_import_tex(expected, actual, kind):
+    # A converted sum/integral may look valid in TeX while AxMath put the
+    # following script outside its operand in the Word preview.
+    operand, _ = unwrap(actual.strip())
+    if NARY_ATOM.search(operand):
+        raise ValueError("AxMath moved a script outside a large-operator operand.")
+    if verification_tokens(expected, kind) != verification_tokens(actual, kind):
+        raise ValueError(f"AxMath TeX round-trip differs. Input: {expected!r}; exported: {actual.strip()!r}.")

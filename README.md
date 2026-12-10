@@ -4,8 +4,8 @@
 
 ## 为什么做这个工具
 
-- **生成 Word 文档时，已有的 AxMath 编辑习惯很难延续。** 常见自动化流程可以写入 LaTeX 源码、Office Math（OMML）或公式图片。需要在 AxMath 中继续双击编辑时，Word 文档里必须嵌入原生 AxMath 对象。这个工具让代理从公式库复用对象，并在指定位置插入或替换它。
-- **公式编号需要跟着文档结构和版心走。** 论文里的行间公式需要居中，编号靠右。固定制表位随着页边距变化容易错位，手动输入的编号也不会随插入或分节更新。工具保留 Word 编号域，并为编号公式使用随正文宽度变化的布局。
+- **生成 Word 文档时，已有的 AxMath 编辑习惯很难延续。** 常见自动化流程可以写入 LaTeX 源码、Office Math（OMML）或公式图片。需要在 AxMath 中继续双击编辑时，Word 文档里必须嵌入原生 AxMath 对象。代理可以从 TeX 后台生成新对象，也可以从公式库复用已有对象，再插入或替换指定位置的公式。
+- **公式版式与行距需要契合论文规范。** 单栏正文用相对页边距定位的 Word 制表符来居中公式、靠右放置编号。章节分隔符使用 AxMath 原生红色隐藏样式（`AMEquationSection`）。行内公式默认沿用正文行距，高分式超出固定行高时会放宽行高以免裁切。
 - **复制出的 TeX 有时会丢失原版式。** 例如，AxMath 可能把等号对齐的推导导出为左对齐的 `matrix` 加行首 `\=`。工具识别这种结构，将它转换为可编译的 `amsmath` 对齐环境，并保留原始导出文本供核对。
 
 ## 功能
@@ -13,18 +13,21 @@
 | 命令 | 用途 |
 | --- | --- |
 | `list` | 列出正文中的 AxMath 公式、索引、上下文和可识别的编号。 |
-| `apply` | 在新副本中插入或替换行内、行间、带编号的公式。支持 AxMath 公式分节、三种编号格式、编号字体和自适应对齐。 |
-| `export-tex` | 导出原生 AxMath 对象的 LaTeX。可导出指定索引或全文，JSON 报告包含原始 TeX、修复结果、告警和 Word 编号。 |
+| `apply` | 从 TeX 生成或复用原生 AxMath 对象，并在新副本中插入或替换公式。支持隐藏分节标记、三种编号格式、编号字体、单栏公式随页边距对齐及行内公式行距保护。 |
+| `export-tex` | 导出指定或全部原生 AxMath 公式。支持 AxMath OLE 原生导出和无 AxMath 的离线重建。 |
+| `extract-previews` | 提取所选公式的内嵌预览，供人工转写或复核。 |
 | `normalize-tex` | 修复已经复制出来的 TeX。支持典型的等号对齐、冗余定界符以及可明确判断的操作数分组。 |
 
 ## 安装
 
-推荐在 Windows 上使用 Python 3.10+。基础文件操作依赖 `lxml`。原生对象导出还需要本机安装并注册 AxMath，以及 `pywin32`。
+推荐在 Windows 上使用 Python 3.10+。基础文件操作依赖 `lxml`。从 TeX 生成全新对象需要 Windows 上的 Word、AxMath 和 `pywin32`。使用 AxMath OLE 导出需要本机已注册的 AxMath 和 `pywin32`。无 AxMath 的离线重建使用 `olefile`。
 
 ~~~powershell
 py -m pip install lxml
-# 需要 export-tex 时再安装
+# 使用 AxMath OLE 导出时安装
 py -m pip install pywin32
+# 无 AxMath 的离线重建时安装
+py -m pip install olefile
 ~~~
 
 ### Codex
@@ -69,8 +72,10 @@ py $tool apply .\input.docx --plan .\plan.json --output .\output.docx
   "numbering": {
     "format": "section-dot",
     "font": "Times New Roman",
-    "layout": "responsive"
-  }
+    "layout": "tabs"
+  },
+  "inline_spacing": "preserve",
+  "hide_section_breaks": true
 }
 ~~~
 
@@ -92,6 +97,31 @@ py $tool normalize-tex .\pasted.tex --kind display --output .\cleaned.tex
 \end{align*}
 ~~~
 
+### 未安装 AxMath 时导出
+
+~~~powershell
+py $tool export-tex .\input.docx --backend offline --output .\equations.tex --report .\equations.json
+py $tool extract-previews .\input.docx 4 --output-dir .\formula-previews
+~~~
+
+离线重建直接读取 AxMath 嵌入对象中的公式结构，无需 Word、AxMath、剪贴板或 OCR。它覆盖已验证的存储布局及常见结构，包括分式、根式、上下标、积分、求和和支持的矩阵布局。生成的 TeX 对应公式的数学结构，原有 LaTeX 命令、空格和字体写法可能不同。遇到未识别的记录，报告会保留公式索引和错误信息并将 `tex` 设为 `null`。可提取该条的内嵌预览供转写。已验证的结构还包括上横线、箭头、绝对值和区间括号。
+
+### 从 TeX 直接生成全新 AxMath 公式
+
+在 `apply` 的插入或替换操作中填写 `tex`，工具会在后台生成原生 AxMath 对象并回读核对，然后写入新的 Word 副本。已有对象仍可通过 `donor` 和 `equation` 复用。同段多个行内标记可一次处理。
+
+~~~json
+{
+  "operations": [
+    {"marker": "[[AX_SYMBOL]]", "kind": "inline", "tex": "G_{i}", "font_pt": 12},
+    {"marker": "[[AX_EQ]]", "kind": "numbered", "tex": "\\int_{0}^{1}{x^{2}}\\,\\mathrm{d}x=\\frac{1}{3}"}
+  ],
+  "numbering": {"format": "section-dash", "layout": "tabs"}
+}
+~~~
+
+生成发生在私有后台桌面的临时文档中。回读不一致时工具会报告对应操作并保留原文件，Agent 可修正 TeX 后重试。单栏正文修改页边距时，Word 会重新定位公式和编号。已有公式可用 `numbering.layout: tabs` 迁移到该布局。
+
 ## 仓库结构
 
 ~~~text
@@ -102,6 +132,7 @@ axmath-word/
 │       ├── SKILL.md
 │       └── scripts/
 │           ├── axmath_docx.py
+│           ├── axmath_native.py
 │           ├── axmath_ole.py
 │           └── axmath_tex.py
 └── agy/
@@ -112,6 +143,7 @@ axmath-word/
                 ├── SKILL.md
                 └── scripts/
                     ├── axmath_docx.py
+                    ├── axmath_native.py
                     ├── axmath_ole.py
                     └── axmath_tex.py
 ~~~
@@ -120,13 +152,14 @@ axmath-word/
 
 ## 实现方式
 
-1. **DOCX 对象编辑。** `axmath_docx.py` 直接处理 OOXML 包，复制 `Equation.AxMath` 的 OLE 嵌入数据和配套预览，重新建立文档关系。替换时保留公式所在位置及其编号域。
-2. **编号与版式。** AxMath 的 `SEQ` 域负责更新公式编号和分节，自适应版式使用横跨正文区的无边框表格。两侧列等宽，公式在中间列居中，编号贴右侧列的右边界。
+1. **DOCX 对象编辑与生成。** `axmath_docx.py` 直接处理 OOXML 包，复制 `Equation.AxMath` 的 OLE 嵌入数据和配套预览，重新建立文档关系。替换时保留公式所在位置及其编号域。新公式由后台 Word 和 AxMath 生成，临时对象回读通过后才能写入目标副本。
+2. **编号、分节与版式。** AxMath 的 `SEQ` 域负责更新公式编号和分节，分节标记使用原生隐藏红色 `AMEquationSection` 字符样式（`<w:vanish/><w:color w:val="FF0000"/>`），并自动将独立分节段落折叠到后续正文段首或收拢空行、同时修复残余可见分节符；单栏正文中的行间公式通过相对页边距定位的制表符保持居中，编号随右页边距移动。多栏排版按栏宽计算固定制表位（`AMDisplayEquation`，默认段前 0 行、段后 0 行，可通过可选 `display_spacing` 覆写），兼容 `tabs`（及兼容旧计划的 `responsive` 别名）并可将旧版三列表格编号公式自动还原为原生制表位段落；行内公式段落默认关闭 `snapToGrid` 并按正文网格或倍数行距锁定安全 `exact` 行距，确保行距一致且不裁切高分式。
 3. **对象导出。** `axmath_ole.py` 在独立的后台 Windows 桌面调用本机 AxMath 的 OLE 导出接口，短暂读取系统剪贴板。正常完成后恢复剪贴板并清理本次启动的 AxMath 进程。导出期间无需启动 Word。
-4. **TeX 修复。** `axmath_tex.py` 按花括号层级和 TeX 环境识别换行、对齐符和矩阵。明确的推导结构可以改写为 `align*` 或 `aligned`，有歧义的结构标记在报告里，供对照原式检查。
+4. **无 AxMath 导出。** `axmath_native.py` 读取 OLE 复合文件中的 `Contents`，检查布局后解析公式节点和子表达式，并重建 TeX。
+5. **TeX 修复。** `axmath_tex.py` 按花括号层级和 TeX 环境识别换行、对齐符和矩阵。明确的推导结构可以改写为 `align*` 或 `aligned`，有歧义的结构标记在报告里，供对照原式检查。
 
 ## 使用范围
 
-- 插入新公式时需要已有的 AxMath 公式作为来源。可在 Word 中用 AxMath 建立一个公式库，再跨文档复用。
-- 工具面向正文中可识别的 `Equation.AxMath` 对象。带书签的公式在重新编号或搬移编号域之前需要检查交叉引用。自适应布局仍受正文宽度约束，长公式须能放入中间列。
+- 已有对象可以跨文档复用。全新公式可直接由 TeX 生成，执行转换的机器需要 Windows、Word 和 AxMath。
+- 工具面向正文中可识别的 `Equation.AxMath` 对象。带书签的公式在重新编号或搬移编号域之前需要检查交叉引用。长公式及其编号需要在可用正文宽度内排下。
 - 目前已用含行内、行间和编号公式的 DOCX 验证插入、替换、分节、编号转换及导出。用 Word 检查了左右页边距调整后的居中和靠右效果。用 `amsmath` 编译验证了等号对齐的示例。
